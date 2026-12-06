@@ -30,9 +30,10 @@ import type { JobDescription } from "@/lib/db";
 interface LoginPortalProps {
   jobs: JobDescription[];
   initialJobId?: string;
+  dbError?: string;
 }
 
-export function LoginPortal({ jobs, initialJobId }: LoginPortalProps) {
+export function LoginPortal({ jobs, initialJobId, dbError }: LoginPortalProps) {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<"signin" | "subscribe">("signin");
   const [selectedJobId, setSelectedJobId] = useState<string>(initialJobId ?? jobs[0]?.id ?? "");
@@ -179,6 +180,15 @@ export function LoginPortal({ jobs, initialJobId }: LoginPortalProps) {
               <h2 className="font-semibold text-lg tracking-tight">Current Job Openings</h2>
               <Badge variant="secondary">{jobs.length} Active</Badge>
             </div>
+
+            {dbError && (
+              <Card className="border-destructive/40 bg-destructive/10">
+                <CardContent className="py-4 text-destructive text-sm">
+                  <p className="font-medium">Database connection error</p>
+                  <p className="mt-1 wrap-break-word text-xs">{dbError}</p>
+                </CardContent>
+              </Card>
+            )}
 
             {jobs.length === 0 ? (
               <Card>

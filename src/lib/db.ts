@@ -68,14 +68,28 @@ const globalForPg = globalThis as unknown as {
 
 function getPool(): Pool {
   if (!globalForPg.__hrPgPool) {
-    const host = process.env.SUPABASE_DB_HOST ?? "";
+    const connectionString = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim();
+    if (connectionString) {
+      globalForPg.__hrPgPool = new Pool({
+        connectionString,
+        ssl: { rejectUnauthorized: false },
+        max: 5,
+        connectionTimeoutMillis: 10000,
+        idleTimeoutMillis: 20000,
+      });
+      return globalForPg.__hrPgPool;
+    }
+
+    const host = process.env.SUPABASE_DB_HOST?.trim() ?? "";
     const port = Number(process.env.SUPABASE_DB_PORT ?? "5432");
-    const user = process.env.SUPABASE_DB_USER ?? "postgres";
+    const user = process.env.SUPABASE_DB_USER?.trim() ?? "postgres";
     const password = process.env.SUPABASE_DB_PASSWORD ?? "";
-    const database = process.env.SUPABASE_DB_NAME ?? "postgres";
+    const database = process.env.SUPABASE_DB_NAME?.trim() ?? "postgres";
 
     if (!host || !password) {
-      throw new Error("Supabase database credentials (SUPABASE_DB_HOST / SUPABASE_DB_PASSWORD) are not configured.");
+      throw new Error(
+        "Supabase database credentials (DATABASE_URL or SUPABASE_DB_HOST / SUPABASE_DB_PASSWORD) are not configured.",
+      );
     }
 
     globalForPg.__hrPgPool = new Pool({
@@ -85,7 +99,9 @@ function getPool(): Pool {
       password,
       database,
       ssl: { rejectUnauthorized: false },
-      max: 10,
+      max: 5,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 20000,
     });
   }
   return globalForPg.__hrPgPool;
@@ -191,7 +207,10 @@ export async function ensureSchema(): Promise<void> {
         ],
       );
     }
-  })();
+  })().catch((err) => {
+    globalForPg.__hrSchemaReady = undefined;
+    throw err;
+  });
   return globalForPg.__hrSchemaReady;
 }
 
