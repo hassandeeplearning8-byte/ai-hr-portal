@@ -1,7 +1,11 @@
-import { Pool } from "pg";
+import { Pool, type PoolConfig } from "pg";
 
 import type { UserRole } from "@/lib/auth";
 import { hashPassword } from "@/lib/passwords";
+import { SUPABASE_ROOT_2021_CA_PEM } from "@/lib/supabase-ca";
+
+import fs from "node:fs";
+import tls, { type ConnectionOptions } from "node:tls";
 
 export type CandidateStatus = "pending" | "shortlisted" | "rejected";
 
@@ -66,17 +70,132 @@ const globalForPg = globalThis as unknown as {
   __hrSchemaReady?: Promise<void>;
 };
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseCaCertificate(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.includes("-----BEGIN CERTIFICATE-----")) {
+    return trimmed.replace(/\\n/g, "\n");
+  }
+
+  // Allow base64-encoded PEM certificate in environment variables (e.g. SUPABASE_DB_CA_CERT)
+  if (/^[A-Za-z0-9+/=\r\n]+$/.test(trimmed) && trimmed.length > 64) {
+    try {
+      const decoded = Buffer.from(trimmed.replace(/\s+/g, ""), "base64").toString("utf8").trim();
+      if (decoded.includes("-----BEGIN CERTIFICATE-----")) {
+        return decoded;
+      }
+    } catch {
+      // Ignore malformed base64 and fall through to path check
+    }
+  }
+
+  if (fs.existsSync(trimmed)) {
+    try {
+      const fileContents = fs.readFileSync(trimmed, "utf8").trim();
+      if (fileContents.includes("-----BEGIN CERTIFICATE-----")) {
+        return fileContents;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function buildTrustedCaBundle(extraInputs: Array<string | null | undefined> = []): string[] {
+  const certs = new Set<string>([...tls.rootCertificates, SUPABASE_ROOT_2021_CA_PEM]);
+  const envCandidates = [process.env.SUPABASE_DB_CA_CERT, process.env.PGSSLROOTCERT, ...extraInputs];
+
+  for (const candidate of envCandidates) {
+    if (!candidate) continue;
+    const parsed = parseCaCertificate(candidate);
+    if (parsed) {
+      certs.add(parsed);
+    }
+  }
+
+  return Array.from(certs);
+}
+
+function isLocalHostname(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+function buildSslConfig(
+  host: string,
+  sslMode?: string | null,
+  extraRootCert?: string | null,
+): ConnectionOptions | boolean {
+  const normalizedMode = (sslMode ?? process.env.PGSSLMODE ?? "").trim().toLowerCase();
+  if (isLocalHostname(host) && normalizedMode === "disable") {
+    return false;
+  }
+
+  return {
+    rejectUnauthorized: true,
+    ca: buildTrustedCaBundle([extraRootCert]),
+    servername: host || undefined,
+  };
+}
+
+function buildPoolConfigFromConnectionString(connectionString: string): PoolConfig {
+  let parsed: URL;
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error("Database connection string (DATABASE_URL / POSTGRES_URL) is not a valid URL.");
+  }
+
+  const host = safeDecodeURIComponent(parsed.hostname.replace(/^\[(.+)\]$/, "$1")).trim();
+  if (!host) {
+    throw new Error("Database connection string is missing a hostname.");
+  }
+
+  const parsedPort = parsed.port ? Number(parsed.port) : 5432;
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 5432;
+  const user = safeDecodeURIComponent(parsed.username) || process.env.SUPABASE_DB_USER?.trim() || "postgres";
+  const password = parsed.password ? safeDecodeURIComponent(parsed.password) : (process.env.SUPABASE_DB_PASSWORD ?? "");
+  const pathnameDb = safeDecodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
+  const database = pathnameDb || process.env.SUPABASE_DB_NAME?.trim() || "postgres";
+  const sslMode = parsed.searchParams.get("sslmode");
+  const sslRootCert = parsed.searchParams.get("sslrootcert");
+  const applicationName = parsed.searchParams.get("application_name")?.trim() || undefined;
+  const options = parsed.searchParams.get("options")?.trim() || undefined;
+
+  // Build explicit PoolConfig without forwarding `connectionString` so `pg-connection-string`
+  // query parameters (e.g. `?sslmode=require` or `?pgbouncer=true`) cannot overwrite our
+  // verified `ssl` CA bundle or trigger weak/conflicting SSL defaults.
+  return {
+    host,
+    port,
+    user,
+    password,
+    database,
+    application_name: applicationName,
+    options,
+    ssl: buildSslConfig(host, sslMode, sslRootCert),
+    max: 5,
+    connectionTimeoutMillis: 10000,
+    idleTimeoutMillis: 20000,
+  };
+}
+
 function getPool(): Pool {
   if (!globalForPg.__hrPgPool) {
     const connectionString = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim();
     if (connectionString) {
-      globalForPg.__hrPgPool = new Pool({
-        connectionString,
-        ssl: { rejectUnauthorized: false },
-        max: 5,
-        connectionTimeoutMillis: 10000,
-        idleTimeoutMillis: 20000,
-      });
+      globalForPg.__hrPgPool = new Pool(buildPoolConfigFromConnectionString(connectionString));
       return globalForPg.__hrPgPool;
     }
 
@@ -98,7 +217,7 @@ function getPool(): Pool {
       user,
       password,
       database,
-      ssl: { rejectUnauthorized: false },
+      ssl: buildSslConfig(host),
       max: 5,
       connectionTimeoutMillis: 10000,
       idleTimeoutMillis: 20000,
@@ -110,70 +229,81 @@ function getPool(): Pool {
 export async function ensureSchema(): Promise<void> {
   globalForPg.__hrSchemaReady ??= (async () => {
     const pool = getPool();
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS portal_users (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('admin', 'applicant')),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-
-      CREATE UNIQUE INDEX IF NOT EXISTS portal_users_email_lower_idx ON portal_users (LOWER(email));
-      CREATE UNIQUE INDEX IF NOT EXISTS portal_users_single_admin_idx ON portal_users ((role)) WHERE role = 'admin';
-
-      CREATE TABLE IF NOT EXISTS job_descriptions (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        title TEXT NOT NULL,
-        department TEXT NOT NULL DEFAULT 'Engineering',
-        location TEXT NOT NULL DEFAULT 'Remote',
-        employment_type TEXT NOT NULL DEFAULT 'Full-time',
-        description TEXT NOT NULL,
-        must_have_skills TEXT[] NOT NULL DEFAULT '{}',
-        nice_to_have_skills TEXT[] NOT NULL DEFAULT '{}',
-        is_active BOOLEAN NOT NULL DEFAULT true,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-
-      ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT 'Remote';
-      ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS employment_type TEXT NOT NULL DEFAULT 'Full-time';
-
-      CREATE TABLE IF NOT EXISTS candidates (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        job_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
-        applicant_user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
-        drive_file_id TEXT UNIQUE,
-        cv_url TEXT NOT NULL,
-        cv_filename TEXT NOT NULL,
-        match_score INTEGER NOT NULL CHECK (match_score >= 0 AND match_score <= 100),
-        must_have_score INTEGER NOT NULL DEFAULT 0 CHECK (must_have_score >= 0 AND must_have_score <= 50),
-        experience_score INTEGER NOT NULL DEFAULT 0 CHECK (experience_score >= 0 AND experience_score <= 30),
-        bonus_score INTEGER NOT NULL DEFAULT 0 CHECK (bonus_score >= 0 AND bonus_score <= 20),
-        ai_summary TEXT NOT NULL,
-        extracted_skills TEXT[] NOT NULL DEFAULT '{}',
-        years_experience TEXT NOT NULL DEFAULT 'Not specified',
-        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'shortlisted', 'rejected')),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-
-      ALTER TABLE candidates ADD COLUMN IF NOT EXISTS applicant_user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL;
-      DROP INDEX IF EXISTS candidates_email_lower_idx;
-      CREATE UNIQUE INDEX IF NOT EXISTS candidates_email_job_unique_idx
-        ON candidates (LOWER(email), job_id)
-        WHERE job_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS candidates_score_idx ON candidates (match_score DESC, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS integration_settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
+    const schemaCheck = await pool.query<{ ready: boolean }>(`
+      SELECT (
+        to_regclass('public.portal_users') IS NOT NULL AND
+        to_regclass('public.job_descriptions') IS NOT NULL AND
+        to_regclass('public.candidates') IS NOT NULL AND
+        to_regclass('public.integration_settings') IS NOT NULL
+      ) AS ready
     `);
+
+    if (!schemaCheck.rows[0]?.ready) {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS portal_users (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('admin', 'applicant')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS portal_users_email_lower_idx ON portal_users (LOWER(email));
+        CREATE UNIQUE INDEX IF NOT EXISTS portal_users_single_admin_idx ON portal_users ((role)) WHERE role = 'admin';
+
+        CREATE TABLE IF NOT EXISTS job_descriptions (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          title TEXT NOT NULL,
+          department TEXT NOT NULL DEFAULT 'Engineering',
+          location TEXT NOT NULL DEFAULT 'Remote',
+          employment_type TEXT NOT NULL DEFAULT 'Full-time',
+          description TEXT NOT NULL,
+          must_have_skills TEXT[] NOT NULL DEFAULT '{}',
+          nice_to_have_skills TEXT[] NOT NULL DEFAULT '{}',
+          is_active BOOLEAN NOT NULL DEFAULT true,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT 'Remote';
+        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS employment_type TEXT NOT NULL DEFAULT 'Full-time';
+
+        CREATE TABLE IF NOT EXISTS candidates (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          job_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
+          applicant_user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+          drive_file_id TEXT UNIQUE,
+          cv_url TEXT NOT NULL,
+          cv_filename TEXT NOT NULL,
+          match_score INTEGER NOT NULL CHECK (match_score >= 0 AND match_score <= 100),
+          must_have_score INTEGER NOT NULL DEFAULT 0 CHECK (must_have_score >= 0 AND must_have_score <= 50),
+          experience_score INTEGER NOT NULL DEFAULT 0 CHECK (experience_score >= 0 AND experience_score <= 30),
+          bonus_score INTEGER NOT NULL DEFAULT 0 CHECK (bonus_score >= 0 AND bonus_score <= 20),
+          ai_summary TEXT NOT NULL,
+          extracted_skills TEXT[] NOT NULL DEFAULT '{}',
+          years_experience TEXT NOT NULL DEFAULT 'Not specified',
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'shortlisted', 'rejected')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        ALTER TABLE candidates ADD COLUMN IF NOT EXISTS applicant_user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL;
+        DROP INDEX IF EXISTS candidates_email_lower_idx;
+        CREATE UNIQUE INDEX IF NOT EXISTS candidates_email_job_unique_idx
+          ON candidates (LOWER(email), job_id)
+          WHERE job_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS candidates_score_idx ON candidates (match_score DESC, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS integration_settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+      `);
+    }
 
     // Seed exactly ONE admin user in Supabase if not already present
     const existingAdmin = await pool.query("SELECT id FROM portal_users WHERE role = 'admin' LIMIT 1");
